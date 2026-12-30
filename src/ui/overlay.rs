@@ -309,12 +309,12 @@ fn target(shared: &Shared) -> Option<(RECT, String, String)> {
     if !config.overlay {
         return None;
     }
-    let reason = {
+    let (reason, folder_apps) = {
         let status = shared.status.lock().unwrap();
         if !status.blocked {
             return None;
         }
-        status.reasons.first().cloned()?
+        (status.reasons.first().cloned()?, status.folders.programs.clone())
     };
     unsafe {
         let window = GetForegroundWindow();
@@ -323,7 +323,8 @@ fn target(shared: &Shared) -> Option<(RECT, String, String)> {
         }
         let mut pid = 0u32;
         GetWindowThreadProcessId(window, Some(&mut pid));
-        if !is_listed(&process_path(pid)?, &config.apps) {
+        let path = process_path(pid)?;
+        if !is_listed(&path, &config.apps) && !is_listed(&path, &folder_apps) {
             return None;
         }
         let mut rect = RECT::default();

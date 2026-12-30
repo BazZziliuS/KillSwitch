@@ -77,6 +77,7 @@ impl App {
                 self.setup_section(ui, view, config);
             }
             self.apps_section(ui, view, config);
+            self.folders_section(ui, view, config);
             networks_section(ui, view, config);
             ui.add_space(widgets::TAB_BAR_CLEARANCE);
         });
@@ -86,7 +87,7 @@ impl App {
     fn setup_section(&mut self, ui: &mut Ui, view: View<'_>, config: &mut Config) {
         let (palette, text) = (&view.palette, view.text);
         let steps = [
-            (Step::AddApp, text.step_add_app, !config.apps.is_empty() || !config.sites.is_empty(), true),
+            (Step::AddApp, text.step_add_app, config.has_targets(), true),
             (Step::TrustNetwork, text.step_trust_network, !config.trusted.is_empty(), true),
             (Step::EnableMode, text.step_enable_mode, config.tun_enabled || config.proxy_enabled, true),
             (Step::AllowServer, text.step_allow_server, !config.allowed_servers.is_empty(), config.server_check),

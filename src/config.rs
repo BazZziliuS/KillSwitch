@@ -1,5 +1,5 @@
 use crate::i18n::Language;
-use regex::{RegexSet, RegexSetBuilder};
+use regex::{Regex, RegexBuilder, RegexSet, RegexSetBuilder};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::net::IpAddr;
@@ -11,6 +11,15 @@ pub struct TrustedNetwork {
     pub name: String,
 }
 
+/// Covers every program in a folder and its subfolders whose file name matches.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct FolderRule {
+    pub folder: PathBuf,
+    /// Regular expression, as `NameFilter` reads it. An empty one covers the whole folder.
+    #[serde(default)]
+    pub pattern: String,
+}
+
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Config {
@@ -19,6 +28,7 @@ pub struct Config {
     /// Display names of the protected apps, keyed by path text, remembered when an app is added. Versions of one
     /// program installed in different folders share a name, so they are listed and toggled together.
     pub app_names: BTreeMap<String, String>,
+    pub folders: Vec<FolderRule>,
     /// Domains made unreachable from every app, except VPN clients, while protection is blocking.
     pub sites: Vec<String>,
     /// Regular expressions; a domain matching any of them is neither offered by the site search nor blocked.
@@ -50,6 +60,7 @@ impl Default for Config {
             enabled: false,
             apps: Vec::new(),
             app_names: BTreeMap::new(),
+            folders: Vec::new(),
             sites: Vec::new(),
             site_filters: Vec::new(),
             trusted: Vec::new(),
@@ -71,10 +82,15 @@ impl Default for Config {
 
 impl Config {
     pub fn can_enable(&self) -> bool {
-        (!self.apps.is_empty() || !self.sites.is_empty())
+        self.has_targets()
             && !self.trusted.is_empty()
             && (self.tun_enabled || self.proxy_enabled)
             && (!self.server_check || !self.allowed_servers.is_empty())
+    }
+
+    /// Whether there is anything for protection to cut off.
+    pub fn has_targets(&self) -> bool {
+        !self.apps.is_empty() || !self.folders.is_empty() || !self.sites.is_empty()
     }
 
     pub fn server_name(&self, address: IpAddr) -> Option<&str> {
@@ -162,6 +178,33 @@ impl HostFilter {
     }
 }
 
+/// Compiled form of `FolderRule::pattern`. Letter case is ignored, and a plain word matches anywhere in the name.
+pub struct NameFilter(Regex);
+
+impl NameFilter {
+    /// `None` when the pattern isn't a valid regular expression.
+    pub fn new(pattern: &str) -> Option<Self> {
+        RegexBuilder::new(pattern).case_insensitive(true).build().ok().map(Self)
+    }
+
+    /// Tried on the name without `.exe`, so that `^chrome$` works, then on the full name, so that `chrome\.exe` does too.
+    /// A match lying entirely in the extension doesn't count: otherwise `ex` would cover every program.
+    pub fn matches(&self, path: &Path) -> bool {
+        let text = |part: Option<&std::ffi::OsStr>| part.map(|part| part.to_string_lossy().into_owned()).unwrap_or_default();
+        let (stem, name) = (text(path.file_stem()), text(path.file_name()));
+        self.0.is_match(&stem) || self.0.find_iter(&name).any(|found| found.start() < stem.len())
+    }
+}
+
+/// A typed or pasted folder path. Only full paths are accepted.
+pub fn normalize_folder(input: &str) -> Option<PathBuf> {
+    let text = input.trim().trim_matches('"').trim().replace('/', "\\");
+    let trimmed = text.trim_end_matches('\\');
+    // The root of a drive keeps its separator: `C:` alone means the current folder on that drive.
+    let folder = PathBuf::from(if trimmed.ends_with(':') { format!("{trimmed}\\") } else { trimmed.to_owned() });
+    folder.is_absolute().then_some(folder)
+}
+
 /// Display names compare without regard to case or surrounding spaces.
 pub fn same_name(a: &str, b: &str) -> bool {
     a.trim().to_lowercase() == b.trim().to_lowercase()
@@ -209,7 +252,28 @@ pub fn normalize_site(input: &str) -> Option<String> {
 
 /// Blocking the VPN client itself would stop it from ever reconnecting.
 pub fn is_vpn_client(path: &Path) -> bool {
-    const CLIENTS: [&str; 7] = ["throne", "thronecore", "happ", "xray", "sing-box", "nekoray", "nekobox"];
+    const CLIENTS: [&str; 20] = [
+        "throne",
+        "thronecore",
+        "happ",
+        "xray",
+        "sing-box",
+        "nekoray",
+        "nekobox",
+        "amneziavpn",
+        "amneziavpn-service",
+        "amneziawg",
+        "tun2socks",
+        "wireguard",
+        "openvpn",
+        "openvpn-gui",
+        "openvpnserv",
+        "openvpnserv2",
+        "tapctl",
+        "adguardvpn",
+        "adguardvpnsvc",
+        "adguardvpn.launcher",
+    ];
     path.file_stem()
         .and_then(|stem| stem.to_str())
         .is_some_and(|stem| CLIENTS.contains(&stem.to_lowercase().as_str()))
@@ -217,7 +281,11 @@ pub fn is_vpn_client(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Config, HostFilter, is_valid_filter, normalize_pattern, normalize_site, pattern_matches};
+    use super::{
+        Config, FolderRule, HostFilter, NameFilter, is_valid_filter, is_vpn_client, normalize_folder, normalize_pattern, normalize_site,
+        pattern_matches,
+    };
+    use std::path::{Path, PathBuf};
 
     #[test]
     fn patterns_match_any_subdomain_or_zone() {
@@ -276,6 +344,59 @@ mod tests {
         assert!(is_valid_filter(r"^ads\."));
         assert!(!is_valid_filter("(unclosed"));
         assert!(!is_valid_filter(""));
+    }
+
+    fn covers(pattern: &str, name: &str) -> bool {
+        NameFilter::new(pattern).unwrap().matches(&Path::new(r"C:\Program Files\WindowsApps\Chess_1.0").join(name))
+    }
+
+    #[test]
+    fn a_word_matches_anywhere_in_the_program_name() {
+        for name in ["ChatGPT.exe", "chrome.exe", "Launcher.exe", "SearchHost.EXE", "ch.exe"] {
+            assert!(covers("ch", name), "{name}");
+        }
+        assert!(!covers("ch", "Calculator.exe"), "the folder's own name must not count");
+        assert!(covers("", "Calculator.exe"));
+    }
+
+    #[test]
+    fn regular_expressions_apply_to_the_name() {
+        assert!(covers("^ch", "chrome.exe") && !covers("^ch", "Launcher.exe"));
+        assert!(covers("^chrome$", "Chrome.exe") && !covers("^chrome$", "chrome_proxy.exe"));
+        assert!(covers(r"^chrome\.exe$", "chrome.exe"));
+        assert!(covers("chat|claude", "claude.exe") && covers("чат", "МойЧат.exe"));
+        assert!(!covers("ex", "claude.exe") && covers("ex", "codex.exe"), "the extension alone must not count");
+        assert!(NameFilter::new("(unclosed").is_none());
+    }
+
+    #[test]
+    fn folders_are_accepted_as_full_paths() {
+        let expected = Some(PathBuf::from(r"C:\Program Files\WindowsApps"));
+        for input in [r"C:\Program Files\WindowsApps", r#" "C:\Program Files\WindowsApps\" "#, "C:/Program Files/WindowsApps/"] {
+            assert_eq!(normalize_folder(input), expected, "{input}");
+        }
+        assert_eq!(normalize_folder("D:"), Some(PathBuf::from(r"D:\")));
+        assert_eq!(normalize_folder(r"D:\"), Some(PathBuf::from(r"D:\")));
+        for input in ["", "WindowsApps", r"\WindowsApps", r"C:apps"] {
+            assert_eq!(normalize_folder(input), None, "{input}");
+        }
+    }
+
+    #[test]
+    fn installed_vpn_clients_are_never_blocked() {
+        for name in ["AmneziaVPN.exe", "AmneziaVPN-service.exe", "tun2socks.exe", "amneziawg.exe", "openvpn.exe", "AdGuardVpn.Launcher.exe"] {
+            assert!(is_vpn_client(&Path::new(r"C:\Program Files\AmneziaVPN").join(name)), "{name}");
+        }
+    }
+
+    #[test]
+    fn a_folder_rule_is_enough_to_protect_and_survives_saving() {
+        let mut config: Config = serde_json::from_str(r#"{"trusted":[{"id":"home","name":"Home"}]}"#).unwrap();
+        assert!(config.folders.is_empty() && !config.can_enable());
+        config.folders.push(FolderRule { folder: r"C:\Program Files\WindowsApps".into(), pattern: "ch".into() });
+        assert!(config.can_enable());
+        let saved = serde_json::to_string(&config).unwrap();
+        assert!(serde_json::from_str::<Config>(&saved).unwrap() == config);
     }
 
     #[test]

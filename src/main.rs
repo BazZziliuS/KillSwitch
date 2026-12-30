@@ -10,7 +10,7 @@ mod ui;
 mod updates;
 
 use config::Config;
-use platform::{autostart, firewall};
+use platform::{autostart, firewall, folder_scan};
 use protection::monitor::{self, Shared};
 use std::sync::atomic::Ordering;
 
@@ -36,6 +36,7 @@ fn main() -> eframe::Result {
         return Ok(());
     }
 
+    folder_scan::allow_protected_folders();
     let config = Config::load();
     if config.autostart {
         // Keeps the scheduled task pointing here if the program has been moved.

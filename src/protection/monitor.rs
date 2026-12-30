@@ -1,12 +1,13 @@
 //! Background loop that observes the network and applies the outcome to the firewall.
 
 use super::exit_watch::ExitWatch;
+use super::folder_watch::{FolderView, FolderWatch};
 use super::history::{self, EventKind, History};
 use super::rules::{self, Reason};
 use super::site_watch::SiteWatch;
 use crate::config::{Config, HostFilter, is_pattern};
 use crate::i18n;
-use crate::platform::firewall::{self, Plan};
+use crate::platform::firewall::{self, Plan, Unblocked};
 use crate::platform::network::{self, Snapshot};
 use crate::platform::{dns_watch, notify};
 use std::collections::BTreeMap;
@@ -33,6 +34,9 @@ pub struct Status {
     pub blocked: bool,
     pub firewall_error: Option<String>,
     pub missing: Vec<PathBuf>,
+    pub folders: Arc<FolderView>,
+    /// Programs from folder rules that couldn't be blocked.
+    pub skipped: Vec<PathBuf>,
     pub unresolved_sites: Vec<String>,
     pub pattern_addresses: BTreeMap<String, usize>,
     pub pattern_watch_failed: bool,
@@ -142,11 +146,12 @@ pub fn run(shared: Arc<Shared>) {
     subscribe();
     let exits = ExitWatch::spawn(wake);
     let site_watch = SiteWatch::spawn(wake);
+    let folder_watch = FolderWatch::spawn(wake);
     let mut host_filter = HostFilter::default();
     let mut announcer = Announcer::default();
     let mut applied: Option<Plan> = None;
     let mut firewall_error = None;
-    let mut missing = Vec::new();
+    let mut unblocked = Unblocked::default();
     let mut was_enabled = shared.config.lock().unwrap().enabled;
     let mut blocked_since = None;
     while !shared.quit.load(Ordering::SeqCst) {
@@ -163,12 +168,20 @@ pub fn run(shared: Arc<Shared>) {
             Vec::new()
         };
         let sites = site_watch.observe(&watched, &config.site_filters, must_block);
+        let folders = folder_watch.observe(&config.folders);
         let ipv6_guarded = config.enabled && !must_block && rules::ipv6_bypasses_tunnel(&config, &snapshot);
         let desired = if must_block {
-            Plan { apps: config.apps.clone(), sites: sites.addresses, exempt: sites.exempt, ..Plan::default() }
+            Plan {
+                apps: config.apps.clone(),
+                folder_apps: folders.programs.clone(),
+                sites: sites.addresses,
+                exempt: sites.exempt,
+                ..Plan::default()
+            }
         } else if ipv6_guarded {
             Plan {
                 ipv6_only_apps: config.apps.clone(),
+                ipv6_only_folder_apps: folders.programs.clone(),
                 sites: sites.addresses.into_iter().filter(IpAddr::is_ipv6).collect(),
                 exempt: sites.exempt,
                 ..Plan::default()
@@ -178,8 +191,8 @@ pub fn run(shared: Arc<Shared>) {
         };
         if applied.as_ref() != Some(&desired) {
             match firewall::apply(&desired) {
-                Ok(not_found) => {
-                    missing = not_found;
+                Ok(outcome) => {
+                    unblocked = outcome;
                     firewall_error = None;
                     applied = Some(desired);
                 }
@@ -225,7 +238,9 @@ pub fn run(shared: Arc<Shared>) {
             enabled: config.enabled,
             blocked: must_block && firewall_error.is_none(),
             firewall_error: firewall_error.clone(),
-            missing: missing.clone(),
+            missing: unblocked.missing.clone(),
+            folders,
+            skipped: unblocked.skipped.clone(),
             unresolved_sites: sites.unresolved,
             pattern_addresses: sites.pattern_addresses,
             pattern_watch_failed: sites.pattern_watch_failed,

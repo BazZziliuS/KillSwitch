@@ -6,6 +6,7 @@
 use std::net::IpAddr;
 use std::os::windows::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use windows::Win32::Foundation::{ERROR_SUCCESS, HANDLE};
 use windows::Win32::NetworkManagement::WindowsFilteringPlatform::*;
@@ -53,16 +54,27 @@ pub struct Plan {
     pub apps: Vec<PathBuf>,
     /// Lose only IPv6, for when the tunnel covers IPv4 and IPv6 would go around it.
     pub ipv6_only_apps: Vec<PathBuf>,
+    /// Programs found by folder rules. One of them that Windows can't identify must not keep the rest from being blocked.
+    pub folder_apps: Arc<Vec<PathBuf>>,
+    pub ipv6_only_folder_apps: Arc<Vec<PathBuf>>,
     pub sites: Vec<IpAddr>,
     /// VPN clients keep reaching blocked addresses: their server may share an address with a blocked site.
     pub exempt: Vec<PathBuf>,
 }
 
+/// Programs in the plan that ended up without a block.
+#[derive(Default)]
+pub struct Unblocked {
+    /// Chosen apps whose file no longer exists.
+    pub missing: Vec<PathBuf>,
+    /// Programs from folder rules that exist but that Windows couldn't identify.
+    pub skipped: Vec<PathBuf>,
+}
+
 /// Atomically makes `plan` the exact set of blocks.
-/// Returns the paths that could not be blocked because the file no longer exists.
-pub fn apply(plan: &Plan) -> Result<Vec<PathBuf>, String> {
+pub fn apply(plan: &Plan) -> Result<Unblocked, String> {
     if DRY_RUN.load(Ordering::SeqCst) {
-        return Ok(Vec::new());
+        return Ok(Unblocked::default());
     }
     unsafe {
         let mut handle = HANDLE::default();
@@ -74,15 +86,21 @@ pub fn apply(plan: &Plan) -> Result<Vec<PathBuf>, String> {
         check(FwpmTransactionBegin0(engine.0, 0), "begin WFP transaction")?;
         register(&engine)?;
         delete_all(&engine)?;
-        let mut missing = Vec::new();
-        for app in &plan.apps {
-            if !add_app(&engine, app)? {
-                missing.push(app.clone());
+        let mut unblocked = Unblocked::default();
+        for (apps, ipv6_only) in [(&plan.apps, false), (&plan.ipv6_only_apps, true)] {
+            for app in apps {
+                match add_app(&engine, app, ipv6_only)? {
+                    Outcome::Added => {}
+                    Outcome::Missing => unblocked.missing.push(app.clone()),
+                    Outcome::Unidentified(error) => return Err(error),
+                }
             }
         }
-        for app in &plan.ipv6_only_apps {
-            if !add_app_ipv6(&engine, app)? {
-                missing.push(app.clone());
+        for (apps, ipv6_only) in [(&plan.folder_apps, false), (&plan.ipv6_only_folder_apps, true)] {
+            for app in apps.iter() {
+                if let Outcome::Unidentified(_) = add_app(&engine, app, ipv6_only)? {
+                    unblocked.skipped.push(app.clone());
+                }
             }
         }
         for address in &plan.sites {
@@ -94,7 +112,7 @@ pub fn apply(plan: &Plan) -> Result<Vec<PathBuf>, String> {
             }
         }
         check(FwpmTransactionCommit0(engine.0), "commit WFP transaction")?;
-        Ok(missing)
+        Ok(unblocked)
     }
 }
 
@@ -189,20 +207,27 @@ unsafe fn add_filter(
     check(unsafe { FwpmFilterAdd0(engine.0, &filter, None, None) }, "add WFP filter")
 }
 
-/// Calls `body` with a condition matching the executable. Returns false when the file does not exist.
+enum Outcome {
+    Added,
+    Missing,
+    /// Windows gave no identity for the file, so nothing can be tied to it.
+    Unidentified(String),
+}
+
+/// Calls `body` with a condition matching the executable.
 unsafe fn with_app_condition(
     app: &Path,
     body: impl FnOnce(&mut FWPM_FILTER_CONDITION0) -> Result<(), String>,
-) -> Result<bool, String> {
+) -> Result<Outcome, String> {
     if !app.exists() {
-        return Ok(false);
+        return Ok(Outcome::Missing);
     }
     let path = wide(app.as_os_str());
     let mut blob: *mut FWP_BYTE_BLOB = std::ptr::null_mut();
-    check(
-        unsafe { FwpmGetAppIdFromFileName0(PCWSTR(path.as_ptr()), &mut blob) },
-        &format!("get app id for {}", app.display()),
-    )?;
+    let code = unsafe { FwpmGetAppIdFromFileName0(PCWSTR(path.as_ptr()), &mut blob) };
+    if let Err(error) = check(code, &format!("get app id for {}", app.display())) {
+        return Ok(Outcome::Unidentified(error));
+    }
     let mut condition = FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_ALE_APP_ID,
         matchType: FWP_MATCH_EQUAL,
@@ -214,11 +239,13 @@ unsafe fn with_app_condition(
     let result = body(&mut condition);
     let mut memory = blob.cast();
     unsafe { FwpmFreeMemory0(&mut memory) };
-    result.map(|()| true)
+    result.map(|()| Outcome::Added)
 }
 
-/// Returns false when the executable does not exist.
-unsafe fn add_app(engine: &Engine, app: &Path) -> Result<bool, String> {
+unsafe fn add_app(engine: &Engine, app: &Path, ipv6_only: bool) -> Result<Outcome, String> {
+    if ipv6_only {
+        return unsafe { add_app_ipv6(engine, app) };
+    }
     let label = app.display().to_string();
     unsafe {
         with_app_condition(app, |condition| {
@@ -236,7 +263,7 @@ unsafe fn add_app(engine: &Engine, app: &Path) -> Result<bool, String> {
 }
 
 /// Loopback stays open: a local service on `::1` is not a route around the tunnel.
-unsafe fn add_app_ipv6(engine: &Engine, app: &Path) -> Result<bool, String> {
+unsafe fn add_app_ipv6(engine: &Engine, app: &Path) -> Result<Outcome, String> {
     let label = format!("IPv6 {}", app.display());
     let not_loopback = FWPM_FILTER_CONDITION0 {
         fieldKey: FWPM_CONDITION_FLAGS,
@@ -259,15 +286,15 @@ unsafe fn add_app_ipv6(engine: &Engine, app: &Path) -> Result<bool, String> {
 
 unsafe fn exempt_client(engine: &Engine, client: &Path) -> Result<(), String> {
     let label = format!("allow {}", client.display());
-    unsafe {
+    let outcome = unsafe {
         with_app_condition(client, |condition| {
             for layer in [FWPM_LAYER_ALE_AUTH_CONNECT_V4, FWPM_LAYER_ALE_AUTH_CONNECT_V6] {
                 add_filter(engine, &label, layer, std::slice::from_mut(condition), FWP_ACTION_PERMIT, Some(WEIGHT_CLIENT_PERMIT))?;
             }
             Ok(())
-        })?;
-    }
-    Ok(())
+        })?
+    };
+    if let Outcome::Unidentified(error) = outcome { Err(error) } else { Ok(()) }
 }
 
 unsafe fn add_site(engine: &Engine, address: IpAddr) -> Result<(), String> {

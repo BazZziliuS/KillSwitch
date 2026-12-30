@@ -1,5 +1,6 @@
 mod add_apps;
 mod catalog;
+mod folders;
 mod history;
 mod home;
 mod language;
@@ -58,6 +59,7 @@ enum Page {
     History,
     Settings,
     AddApps,
+    FolderRule,
     AddSite,
     SiteScan,
     SiteFilters,
@@ -90,6 +92,7 @@ struct App {
     confirm_quit: bool,
     editing_server: Option<IpAddr>,
     scan: Option<sites::Scan>,
+    folder_draft: Option<folders::Draft>,
     start_hidden: bool,
     host_filter: HostFilter,
     /// Where the exclusions page returns to.
@@ -120,6 +123,7 @@ impl App {
             confirm_quit: false,
             editing_server: None,
             scan: None,
+            folder_draft: None,
             start_hidden,
             host_filter: HostFilter::default(),
             filters_back: Page::Sites,
@@ -220,6 +224,7 @@ impl eframe::App for App {
                 Page::History => self.history_page(page_ui, view),
                 Page::Settings => self.settings_page(page_ui, view, &mut config),
                 Page::AddApps => self.add_apps_page(page_ui, view, &mut config),
+                Page::FolderRule => self.folder_rule_page(page_ui, view, &mut config),
                 Page::AddSite => self.add_site_page(page_ui, view, &mut config),
                 Page::SiteScan => self.site_scan_page(page_ui, view, &mut config),
                 Page::SiteFilters => self.site_filters_page(page_ui, view, &mut config),

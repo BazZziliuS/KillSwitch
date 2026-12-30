@@ -23,6 +23,7 @@ English · [Русский](README.ru.md)
 ## Features
 
 - **Choose the apps.** Pick from what's open or browse to any `.exe`. Everything else keeps its normal connection. A program is remembered by name, so copies of it in different folders appear once, and a copy left behind by an update is replaced.
+- **Choose whole folders.** A folder rule covers every program in a folder and its subfolders whose file name matches a regular expression, e.g. `ch` in `C:\Program Files\WindowsApps`. Programs installed or updated later are picked up by themselves. An empty pattern covers the whole folder.
 - **Choose the sites.** Listed domains become unreachable from every app except your VPN client while protection is blocking.
 - **Finds related addresses.** When you add a site, KillSwitch reads it through the VPN and offers its subdomains and the services it uses.
 - **Patterns.** An entry such as `*inst*` covers every domain containing those letters, in any zone. Its addresses are learned from Windows DNS client events as apps use those domains.
@@ -67,6 +68,7 @@ Closing the window keeps KillSwitch running in the tray. Quitting from the app o
 - **TUN** counts as on when the selected adapter is up and the route to the internet goes through it.
 - **System proxy** counts as on when Windows has a proxy set on this computer and something is listening on its port.
 - **Blocking** uses persistent [Windows Filtering Platform](https://learn.microsoft.com/windows/win32/fwp/windows-filtering-platform-start-page) filters keyed to each executable. Unlike firewall rules, these also cover loopback, which is how apps reach a local proxy.
+- **Folders** are turned into a list of `.exe` files, which is renewed within a second or so of a change and remembered in `%APPDATA%\KillSwitch\folders.json`, so a block covers them right from startup. VPN clients, everything in the Windows folder and KillSwitch itself are never covered.
 - **Sites** are blocked by IP address. Addresses are looked up about once a minute while protection is on, and more often during a block, then remembered in `%APPDATA%\KillSwitch\sites.json`.
 - **Public address** is checked while the VPN is on: KillSwitch asks [ipify](https://www.ipify.org) or [icanhazip](https://icanhazip.com) through the VPN about every 15 seconds, and [ipwho.is](https://ipwho.is) once per new address for its country. Those services see only your VPN's address, and nothing is asked while the VPN is off. Turn off **Show IP and country** on the **VPN** tab to stop it.
 - **Server check** is off by default. When on, the public address is compared with your allowed list.
@@ -74,7 +76,8 @@ Closing the window keeps KillSwitch running in the tray. Quitting from the app o
 ## Known limitations
 
 - Blocking reacts to a change, so a very short leak window exists: near-instant for adapter and route changes, up to 0.3 s when the system proxy is switched off.
-- Only the selected executable is blocked. If an app does its networking in a separate `.exe`, add that one too.
+- Only the selected executable is blocked. If an app does its networking in a separate `.exe`, add that one too, or cover its folder.
+- A program that appears in a covered folder during a block can be online until the folder has been read again: usually about a second, up to several in very large folders. A pattern is compared with the file name only, not with the folder or the title of the program.
 - While blocked, an app also loses access to `127.0.0.1`.
 - Site blocking works on addresses, so sites sharing a CDN address go offline together, and a site can briefly load from an address not seen yet. Only the domain and its `www` address are covered. Non-Latin domains must be entered in punycode.
 - A server is identified by its public address. If the VPN changes server without restarting the tunnel, the change is noticed at the next check, up to 15 s later. A server with several exit addresses needs each one allowed.
