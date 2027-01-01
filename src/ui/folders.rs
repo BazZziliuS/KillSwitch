@@ -242,6 +242,7 @@ fn preview(ui: &mut Ui, view: View<'_>, draft: &Draft) {
         widgets::footnote(ui, text.folder_nothing, palette.orange);
         return;
     }
+    widgets::footnote(ui, text.folder_vpn_warning, palette.secondary);
     let more = programs.len().saturating_sub(MAX_SHOWN);
     let footer = (more > 0).then(|| (text.folder_more)(more));
     section(ui, palette, Some(&(text.folder_matches)(programs.len())), footer.as_deref(), |group| {

@@ -251,32 +251,48 @@ pub fn normalize_site(input: &str) -> Option<String> {
 }
 
 /// Blocking the VPN client itself would stop it from ever reconnecting.
+/// Only names are known here, so a client named like none of these goes unrecognized.
 pub fn is_vpn_client(path: &Path) -> bool {
-    const CLIENTS: [&str; 20] = [
+    /// Distinctive enough to count anywhere in the name: clients come with services and helpers named after them.
+    const FRAGMENTS: [&str; 9] =
+        ["vpn", "wireguard", "amneziawg", "hiddify", "mihomo", "v2ray", "nekoray", "nekobox", "shadowsocks"];
+    /// Names whose parts also occur in ordinary programs.
+    const CLIENTS: [&str; 30] = [
         "throne",
         "thronecore",
         "happ",
         "xray",
         "sing-box",
-        "nekoray",
-        "nekobox",
-        "amneziavpn",
-        "amneziavpn-service",
-        "amneziawg",
         "tun2socks",
-        "wireguard",
-        "openvpn",
-        "openvpn-gui",
-        "openvpnserv",
-        "openvpnserv2",
         "tapctl",
-        "adguardvpn",
-        "adguardvpnsvc",
-        "adguardvpn.launcher",
+        "clash",
+        "clash-verge",
+        "clash-verge-service",
+        "clash verge",
+        "clash for windows",
+        "clash-win64",
+        "clash-meta",
+        "flclash",
+        "flclashcore",
+        "flclashhelperservice",
+        "karing",
+        "karingservice",
+        "mullvad-daemon",
+        "windscribe",
+        "windscribeservice",
+        "surfshark",
+        "surfshark.service",
+        "warp-svc",
+        "cloudflare warp",
+        "tailscaled",
+        "tailscale-ipn",
+        "psiphon3",
+        "psiphon-tunnel-core",
     ];
-    path.file_stem()
-        .and_then(|stem| stem.to_str())
-        .is_some_and(|stem| CLIENTS.contains(&stem.to_lowercase().as_str()))
+    path.file_stem().and_then(|stem| stem.to_str()).is_some_and(|stem| {
+        let stem = stem.to_lowercase();
+        CLIENTS.contains(&stem.as_str()) || FRAGMENTS.iter().any(|fragment| stem.contains(fragment))
+    })
 }
 
 #[cfg(test)]
@@ -386,6 +402,12 @@ mod tests {
     fn installed_vpn_clients_are_never_blocked() {
         for name in ["AmneziaVPN.exe", "AmneziaVPN-service.exe", "tun2socks.exe", "amneziawg.exe", "openvpn.exe", "AdGuardVpn.Launcher.exe"] {
             assert!(is_vpn_client(&Path::new(r"C:\Program Files\AmneziaVPN").join(name)), "{name}");
+        }
+        for name in ["Hiddify.exe", "HiddifyCli.exe", "ProtonVPN.Client.exe", "ProtonVPNService.exe", "verge-mihomo.exe", "v2rayN.exe", "FlClash.exe"] {
+            assert!(is_vpn_client(Path::new(name)), "{name}");
+        }
+        for name in ["chrome.exe", "claude.exe", "Clash Royale.exe", "WarpTerminal.exe", "happy.exe"] {
+            assert!(!is_vpn_client(Path::new(name)), "{name}");
         }
     }
 
