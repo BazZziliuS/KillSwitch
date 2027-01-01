@@ -46,16 +46,19 @@ pub(super) struct Draft {
     original: Option<FolderRule>,
     folder: String,
     pattern: String,
+    match_subfolders: bool,
     typed_at: Option<Instant>,
     search: Option<Search>,
-    /// Programs matching the pattern they are stored with, so they are picked out once and not on every frame.
-    preview: Option<(String, Vec<PathBuf>)>,
+    /// Programs matching the pattern and switch they are stored with, so they are picked out once and not on every frame.
+    preview: Option<(String, bool, Vec<PathBuf>)>,
 }
 
 impl Draft {
     fn new(original: Option<FolderRule>) -> Self {
         let (folder, pattern) = original.as_ref().map_or_else(Default::default, |rule| (rule.folder.display().to_string(), rule.pattern.clone()));
-        Self { original, folder, pattern, typed_at: None, search: None, preview: None }
+        // New rules cover an app together with its helpers.
+        let match_subfolders = original.as_ref().is_none_or(|rule| rule.match_subfolders);
+        Self { original, folder, pattern, match_subfolders, typed_at: None, search: None, preview: None }
     }
 
     /// Keeps the search in step with the folder field.
@@ -76,10 +79,14 @@ impl Draft {
     }
 
     fn update_preview(&mut self) {
-        let Some(found) = self.search.as_ref().and_then(|search| search.found.as_ref()) else { return };
-        if self.preview.as_ref().is_none_or(|(pattern, _)| *pattern != self.pattern) {
-            let programs = NameFilter::new(&self.pattern).map(|filter| folder_watch::matching(&found.programs, &filter));
-            self.preview = Some((self.pattern.clone(), programs.unwrap_or_default()));
+        let Some(search) = &self.search else { return };
+        let Some(found) = &search.found else { return };
+        let current = self.preview.as_ref().is_some_and(|(pattern, by_folder, _)| *pattern == self.pattern && *by_folder == self.match_subfolders);
+        if !current {
+            let root = self.match_subfolders.then_some(&*search.folder);
+            // Trimmed as it will be when saved.
+            let programs = NameFilter::new(self.pattern.trim()).map(|filter| folder_watch::matching(&found.programs, &filter, root));
+            self.preview = Some((self.pattern.clone(), self.match_subfolders, programs.unwrap_or_default()));
         }
     }
 }
@@ -91,7 +98,7 @@ impl App {
         section(ui, palette, Some(text.folders), Some(text.folders_footer), |group| {
             for (index, rule) in config.folders.iter().enumerate() {
                 let title = rule.folder.display().to_string();
-                let id = format!("folder {title} {}", rule.pattern);
+                let id = format!("folder {title} {} {}", rule.pattern, rule.match_subfolders);
                 let (summary, color) = summary(view, rule);
                 let output = group.row(Row::new(&id, &title, Trailing::Remove).subtitle(&summary, color).tappable());
                 if output.trailing_clicked {
@@ -140,6 +147,12 @@ impl App {
             self.notice = None;
         }
         widgets::footnote(ui, text.folder_pattern_footer, palette.secondary);
+        section(ui, palette, None, Some(text.folder_subfolders_footer), |group| {
+            let switch = Trailing::Switch { on: draft.match_subfolders, enabled: true };
+            if group.row(Row::new("match-subfolders", text.folder_subfolders, switch)).trailing_clicked {
+                draft.match_subfolders = !draft.match_subfolders;
+            }
+        });
 
         draft.update_search();
         draft.update_preview();
@@ -189,7 +202,7 @@ fn finished_rule(draft: &Draft) -> Result<FolderRule, Refusal> {
     }
     let pattern = draft.pattern.trim().to_owned();
     NameFilter::new(&pattern).ok_or(Refusal::Pattern)?;
-    Ok(FolderRule { folder, pattern })
+    Ok(FolderRule { folder, pattern, match_subfolders: draft.match_subfolders })
 }
 
 /// Replaces the edited rule in place, or adds a new one. The same rule is never listed twice.
@@ -230,7 +243,7 @@ fn preview(ui: &mut Ui, view: View<'_>, draft: &Draft) {
         widgets::footnote(ui, text.folder_searching, palette.secondary);
         return;
     };
-    let programs = draft.preview.as_ref().map_or(&[][..], |(_, programs)| programs);
+    let programs = draft.preview.as_ref().map_or(&[][..], |(_, _, programs)| programs);
     if found.missing {
         widgets::footnote(ui, text.folder_missing, palette.orange);
         return;
@@ -265,7 +278,7 @@ mod tests {
     use super::*;
 
     fn rule(folder: &str, pattern: &str) -> FolderRule {
-        FolderRule { folder: folder.into(), pattern: pattern.into() }
+        FolderRule { folder: folder.into(), pattern: pattern.into(), match_subfolders: false }
     }
 
     #[test]

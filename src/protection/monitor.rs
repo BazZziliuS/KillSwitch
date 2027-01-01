@@ -189,7 +189,7 @@ pub fn run(shared: Arc<Shared>) {
         } else {
             Plan::default()
         };
-        if applied.as_ref() != Some(&desired) {
+        if applied.as_ref() != Some(&desired) || unblocked.has_returned() {
             match firewall::apply(&desired) {
                 Ok(outcome) => {
                     unblocked = outcome;

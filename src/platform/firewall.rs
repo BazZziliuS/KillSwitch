@@ -69,6 +69,15 @@ pub struct Unblocked {
     pub missing: Vec<PathBuf>,
     /// Programs from folder rules that exist but that Windows couldn't identify.
     pub skipped: Vec<PathBuf>,
+    /// Programs from folder rules whose file was gone. An update may be putting it back this very moment.
+    pub absent: Vec<PathBuf>,
+}
+
+impl Unblocked {
+    /// Whether a file that was gone is there again, so the same plan has to be applied once more to cover it.
+    pub fn has_returned(&self) -> bool {
+        self.missing.iter().chain(&self.absent).any(|path| path.exists())
+    }
 }
 
 /// Atomically makes `plan` the exact set of blocks.
@@ -98,8 +107,10 @@ pub fn apply(plan: &Plan) -> Result<Unblocked, String> {
         }
         for (apps, ipv6_only) in [(&plan.folder_apps, false), (&plan.ipv6_only_folder_apps, true)] {
             for app in apps.iter() {
-                if let Outcome::Unidentified(_) = add_app(&engine, app, ipv6_only)? {
-                    unblocked.skipped.push(app.clone());
+                match add_app(&engine, app, ipv6_only)? {
+                    Outcome::Added => {}
+                    Outcome::Missing => unblocked.absent.push(app.clone()),
+                    Outcome::Unidentified(_) => unblocked.skipped.push(app.clone()),
                 }
             }
         }
@@ -320,5 +331,22 @@ unsafe fn add_site(engine: &Engine, address: IpAddr) -> Result<(), String> {
         FWPM_FILTER_CONDITION0 { fieldKey: FWPM_CONDITION_IP_REMOTE_ADDRESS, matchType: FWP_MATCH_EQUAL, conditionValue: value };
     unsafe {
         add_filter(engine, &format!("site {address}"), layer, std::slice::from_mut(&mut condition), FWP_ACTION_BLOCK, Some(WEIGHT_SITE_BLOCK))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Unblocked;
+    use crate::platform::folder_scan::tests::TempFolder;
+
+    #[test]
+    fn a_file_put_back_by_an_update_is_noticed() {
+        let folder = TempFolder::new("returned");
+        let path = folder.0.join("app.exe");
+        let chosen = Unblocked { missing: vec![path.clone()], ..Unblocked::default() };
+        let found = Unblocked { absent: vec![path], ..Unblocked::default() };
+        assert!(!chosen.has_returned() && !found.has_returned());
+        folder.file("app.exe", "x");
+        assert!(chosen.has_returned() && found.has_returned());
     }
 }

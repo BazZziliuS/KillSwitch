@@ -11,13 +11,17 @@ pub struct TrustedNetwork {
     pub name: String,
 }
 
-/// Covers every program in a folder and its subfolders whose file name matches.
+/// Covers every program in a folder and its subfolders whose file name, or a subfolder on the way to it, matches.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct FolderRule {
     pub folder: PathBuf,
     /// Regular expression, as `NameFilter` reads it. An empty one covers the whole folder.
     #[serde(default)]
     pub pattern: String,
+    /// Whether names of subfolders count too, so that an app's helpers are covered by the name of its folder.
+    /// Off for rules saved before this existed: they keep covering what they did.
+    #[serde(default)]
+    pub match_subfolders: bool,
 }
 
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
@@ -193,6 +197,16 @@ impl NameFilter {
         let text = |part: Option<&std::ffi::OsStr>| part.map(|part| part.to_string_lossy().into_owned()).unwrap_or_default();
         let (stem, name) = (text(path.file_stem()), text(path.file_name()));
         self.0.is_match(&stem) || self.0.find_iter(&name).any(|found| found.start() < stem.len())
+    }
+
+    /// Whether a folder between `root` and the program matches. The names of `root` itself don't count, as they would
+    /// cover everything. A program outside it was reached through a link, so all of its folders are tried.
+    pub fn matches_subfolder(&self, path: &Path, root: &Path) -> bool {
+        let names = |path: &Path| path.iter().map(|part| part.to_string_lossy().into_owned()).collect::<Vec<_>>();
+        let (folders, root) = (names(path.parent().unwrap_or(path)), names(root));
+        let inside = folders.len() >= root.len() && folders.iter().zip(&root).all(|(a, b)| a.to_lowercase() == b.to_lowercase());
+        // Outside, the drive and its separator are skipped.
+        folders.iter().skip(if inside { root.len() } else { 2 }).any(|name| self.0.is_match(name))
     }
 }
 
@@ -386,6 +400,17 @@ mod tests {
     }
 
     #[test]
+    fn subfolder_names_count_only_below_the_rule() {
+        let root = Path::new(r"c:\program files\windowsapps");
+        let matches = |pattern: &str, path: &str| NameFilter::new(pattern).unwrap().matches_subfolder(Path::new(path), root);
+        let helper = r"C:\Program Files\WindowsApps\Claude_1.0_x64\app\helper.exe";
+        assert!(matches("claude", helper) && matches("^claude_", helper) && matches("^app$", helper));
+        assert!(!matches("windowsapps|program", helper), "the rule's own folder must not count");
+        assert!(!matches("helper", helper), "the file name is compared separately");
+        assert!(matches("claude", r"D:\WindowsApps\Claude_1.0_x64\helper.exe"), "behind a link to another drive");
+    }
+
+    #[test]
     fn folders_are_accepted_as_full_paths() {
         let expected = Some(PathBuf::from(r"C:\Program Files\WindowsApps"));
         for input in [r"C:\Program Files\WindowsApps", r#" "C:\Program Files\WindowsApps\" "#, "C:/Program Files/WindowsApps/"] {
@@ -415,7 +440,9 @@ mod tests {
     fn a_folder_rule_is_enough_to_protect_and_survives_saving() {
         let mut config: Config = serde_json::from_str(r#"{"trusted":[{"id":"home","name":"Home"}]}"#).unwrap();
         assert!(config.folders.is_empty() && !config.can_enable());
-        config.folders.push(FolderRule { folder: r"C:\Program Files\WindowsApps".into(), pattern: "ch".into() });
+        config.folders.push(FolderRule { folder: r"C:\Program Files\WindowsApps".into(), pattern: "ch".into(), match_subfolders: true });
+        let old: FolderRule = serde_json::from_str(r#"{"folder":"C:\\Apps","pattern":"ch"}"#).unwrap();
+        assert!(!old.match_subfolders, "rules from 1.7.0 keep their meaning");
         assert!(config.can_enable());
         let saved = serde_json::to_string(&config).unwrap();
         assert!(serde_json::from_str::<Config>(&saved).unwrap() == config);

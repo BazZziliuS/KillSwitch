@@ -119,7 +119,7 @@ fn view(rules: &[FolderRule], found: &BTreeMap<PathBuf, Found>, scanned: &BTreeS
             let folder = found.get(&rule.folder);
             let filter = NameFilter::new(&rule.pattern);
             let programs = match (&filter, folder) {
-                (Some(filter), Some(folder)) => matching(&folder.programs, filter),
+                (Some(filter), Some(folder)) => matching(&folder.programs, filter, rule.match_subfolders.then_some(&*rule.folder)),
                 _ => Vec::new(),
             };
             all.extend(programs.iter().cloned());
@@ -137,12 +137,12 @@ fn view(rules: &[FolderRule], found: &BTreeMap<PathBuf, Found>, scanned: &BTreeS
 }
 
 /// The programs a rule covers. A broad pattern must not catch what brings the internet back: the VPN client, Windows
-/// itself, and KillSwitch, which checks the VPN's address.
-pub fn matching(programs: &[PathBuf], filter: &NameFilter) -> Vec<PathBuf> {
+/// itself, and KillSwitch, which checks the VPN's address. With `root`, names of its subfolders count as well.
+pub fn matching(programs: &[PathBuf], filter: &NameFilter, root: Option<&Path>) -> Vec<PathBuf> {
     let own = std::env::current_exe().and_then(std::fs::canonicalize).map(folder_scan::plain).ok();
     programs
         .iter()
-        .filter(|path| filter.matches(path))
+        .filter(|path| filter.matches(path) || root.is_some_and(|root| filter.matches_subfolder(path, root)))
         .filter(|path| !config::is_vpn_client(path) && !folder_scan::is_windows_path(path) && own.as_ref() != Some(*path))
         .cloned()
         .collect()
@@ -233,7 +233,7 @@ mod tests {
     use crate::platform::folder_scan::tests::TempFolder;
 
     fn rule(folder: &str, pattern: &str) -> FolderRule {
-        FolderRule { folder: folder.into(), pattern: pattern.into() }
+        FolderRule { folder: folder.into(), pattern: pattern.into(), match_subfolders: false }
     }
 
     fn found(programs: &[&str]) -> Found {
@@ -255,6 +255,17 @@ mod tests {
     }
 
     #[test]
+    fn a_rule_can_cover_helpers_by_the_folder_of_their_app() {
+        let apps = r"C:\Program Files\WindowsApps";
+        let programs = [r"C:\Program Files\WindowsApps\Claude_1.0\app\node.exe", r"C:\Program Files\WindowsApps\Claude_1.0\openvpn.exe"];
+        let folders = BTreeMap::from([(PathBuf::from(apps), found(&programs))]);
+        let by_folder = FolderRule { match_subfolders: true, ..rule(apps, "claude") };
+        let view = view(&[rule(apps, "claude"), by_folder], &folders, &BTreeSet::new());
+        assert!(view.rules[0].programs.is_empty());
+        assert_eq!(view.rules[1].programs, [PathBuf::from(programs[0])], "VPN clients stay spared");
+    }
+
+    #[test]
     fn a_broad_rule_spares_the_vpn_windows_and_killswitch() {
         let windows = std::env::var("SystemRoot").unwrap();
         let own = folder_scan::plain(std::fs::canonicalize(std::env::current_exe().unwrap()).unwrap());
@@ -267,7 +278,7 @@ mod tests {
             own,
             PathBuf::from(r"C:\Apps\chat.exe"),
         ];
-        assert_eq!(matching(&programs, &NameFilter::new("").unwrap()), [PathBuf::from(r"C:\Apps\chat.exe")]);
+        assert_eq!(matching(&programs, &NameFilter::new("").unwrap(), None), [PathBuf::from(r"C:\Apps\chat.exe")]);
     }
 
     #[test]
